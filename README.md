@@ -465,8 +465,7 @@ In the Lambda workflows:
   summary. The plan has always gone on without a key, so a failed exchange does not stop the
   deploy: the step is marked failed and the summary shows fingerprints only.
 
-The action has had no release yet and its README says its behaviour may still change, so the
-workflows pin it to a commit.
+The workflows pin the action to the commit of its `v0.1.0` release.
 
 [drift-doc]: https://github.com/kosli-dev/knowledge-base/blob/main/drift-detection.md
 [kosli-credentials]: https://github.com/kosli-dev/configure-kosli-credentials
