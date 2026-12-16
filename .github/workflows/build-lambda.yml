@@ -548,7 +548,7 @@ jobs:
       contents: read
     # The controls' params are read at this pin, but each policy runs at the
     # version currently published in Kosli.
-    uses: kosli-dev/sdlc-policies/.github/workflows/evaluate-policy.yml@e81a3617a99a1413116e90563dd26a3fb2ebd921
+    uses: kosli-dev/sdlc-policies/.github/workflows/evaluate-policy.yml@aef0847f7f0ae3ed8de65af22fdf4bd54a299d93
     with:
       controls: ${{ inputs.controls }}
       params: ${{ needs.build.outputs.params }}
