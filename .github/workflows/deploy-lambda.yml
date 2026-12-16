@@ -34,7 +34,7 @@ on:
         default: "lambda-packages-dacef8339fbd41ce31c346f854a85d0c74f7c4e8"
         type: string
       kosli_flow:
-        description: "Kosli flow of the package, from build-lambda.yml. With kosli_trail and the kosli_api_token secret, the plan names the commit each account runs."
+        description: "Kosli flow of the package, from build-lambda.yml. With kosli_trail, and kosli_service_account or the kosli_api_token secret, the plan names the commit each account runs."
         default: ""
         type: string
       kosli_trail:
@@ -47,12 +47,16 @@ on:
       kosli_org:
         default: "kosli"
         type: string
+      kosli_service_account:
+        description: "Kosli service account to act as through OIDC, in place of the kosli_api_token secret. It needs a trust rule that admits the caller's jobs. Empty means the secret is used, if it is given."
+        default: ""
+        type: string
       kosli_cli_version:
         default: "latest"
         type: string
     secrets:
       kosli_api_token:
-        description: "Reads the flow, to find the commit of the code each account runs. Without it the plan shows fingerprints only."
+        description: "Reads the flow, to find the commit of the code each account runs. Without it, and without kosli_service_account, the plan shows fingerprints only."
         required: false
 
 jobs:
@@ -89,11 +93,32 @@ jobs:
       REGION: ${{ matrix.aws_region }}
       KOSLI_ORG: ${{ inputs.kosli_org }}
       KOSLI_HOST: ${{ inputs.kosli_host }}
-      KOSLI_API_TOKEN: ${{ secrets.kosli_api_token }}
       KOSLI_FLOW: ${{ inputs.kosli_flow }}
       NEW_COMMIT: ${{ inputs.kosli_trail }}
       REPOSITORY_URL: ${{ github.server_url }}/${{ github.repository }}
     steps:
+      # KOSLI_API_TOKEN is deliberately not in the job's env above. With
+      # kosli_service_account set, configure-kosli-credentials supplies the
+      # token by writing it to GITHUB_ENV. GitHub documents that a step's env
+      # beats the job's, but not how the job's env ranks against GITHUB_ENV, so
+      # a job-level value might hide the action's token. The key therefore
+      # arrives through GITHUB_ENV as well, and only when no service account
+      # is named. This step is first so that every later step still sees the
+      # key, set or empty, as it did when the job's env carried it.
+      - name: Export Kosli API key
+        if: inputs.kosli_service_account == ''
+        env:
+          API_KEY: ${{ secrets.kosli_api_token }}
+        run: |
+          # The delimiter form carries any value unchanged. The delimiter only
+          # has to differ from every line of the caller's own secret.
+          delimiter="kosli_api_key_${RANDOM}${RANDOM}${RANDOM}"
+          {
+            echo "KOSLI_API_TOKEN<<${delimiter}"
+            printf '%s\n' "$API_KEY"
+            echo "$delimiter"
+          } >> "$GITHUB_ENV"
+
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@ec61189d14ec14c8efccab744f656cffd0e33f37 # v6.1.0
         with:
@@ -104,9 +129,23 @@ jobs:
           retry-max-attempts: 3
 
       - uses: kosli-dev/setup-cli-action@060e7f9bf6ac246743d6a62c5df847dfe7050867 # v5.2.1
-        if: env.KOSLI_API_TOKEN != '' && env.KOSLI_FLOW != ''
+        if: inputs.kosli_flow != '' && (env.KOSLI_API_TOKEN != '' || inputs.kosli_service_account != '')
         with:
           version: ${{ inputs.kosli_cli_version }}
+
+      # Kosli is read here only to name a commit in the summary, and the plan
+      # has always gone on without a key. So a failed exchange is not allowed
+      # to stop the deploy: the step is marked failed, no token is exported,
+      # and the summary shows fingerprints only.
+      - name: Configure Kosli credentials
+        if: inputs.kosli_service_account != '' && inputs.kosli_flow != ''
+        continue-on-error: true
+        timeout-minutes: 2
+        uses: kosli-dev/configure-kosli-credentials@ac98db7276f728abb270d9a2205015d8900fe929 # v0.1.0
+        with:
+          host: ${{ inputs.kosli_host }}
+          org: ${{ inputs.kosli_org }}
+          service-account: ${{ inputs.kosli_service_account }}
 
       # Lambda reports the code's SHA-256 in base64; Kosli fingerprints in hex.
       - name: Compare the running code with the package
@@ -115,8 +154,10 @@ jobs:
           running=$(aws lambda get-function --function-name "$FUNCTION_NAME" \
             --query Configuration.CodeSha256 --output text | base64 -d | od -An -tx1 | tr -d ' \n')
 
+          # With a service account, nothing sets the token when there was no
+          # exchange or it failed, and this script runs under `set -u`.
           old_commit=""
-          if [ -n "$KOSLI_API_TOKEN" ] && [ -n "$KOSLI_FLOW" ]; then
+          if [ -n "${KOSLI_API_TOKEN:-}" ] && [ -n "$KOSLI_FLOW" ]; then
             old_commit=$(kosli get artifact "$KOSLI_FLOW@$running" --output json 2>/dev/null \
               | jq -r '[.. | objects | .git_commit? | strings][0] // empty' || true)
           fi
@@ -135,7 +176,7 @@ jobs:
               echo "**No change:** the account already runs this package."
             elif [ -n "$old_commit" ] && [ -n "$NEW_COMMIT" ]; then
               echo "**Change:** [${old_commit:0:12}...${NEW_COMMIT:0:12}]($REPOSITORY_URL/compare/$old_commit...$NEW_COMMIT)"
-            elif [ -n "$KOSLI_API_TOKEN" ] && [ -n "$KOSLI_FLOW" ]; then
+            elif [ -n "${KOSLI_API_TOKEN:-}" ] && [ -n "$KOSLI_FLOW" ]; then
               echo "**Change:** the running code is not an artifact of \`$KOSLI_FLOW\`, so it has no build trail."
             else
               echo "**Change:** the code changes; without a Kosli flow and token the running code's commit is unknown."

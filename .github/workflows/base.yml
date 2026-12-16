@@ -393,7 +393,7 @@ jobs:
       - name: Configure Kosli credentials
         if: inputs.kosli_template_file != '' && inputs.kosli_service_account != ''
         timeout-minutes: 2
-        uses: kosli-dev/configure-kosli-credentials@ac98db7276f728abb270d9a2205015d8900fe929 # unreleased: no version is tagged yet
+        uses: kosli-dev/configure-kosli-credentials@ac98db7276f728abb270d9a2205015d8900fe929 # v0.1.0
         with:
           host: ${{ inputs.kosli_host }}
           org: ${{ inputs.kosli_org }}
@@ -481,7 +481,7 @@ jobs:
       - name: Configure Kosli credentials after the apply
         if: inputs.tf_apply && inputs.kosli_template_file != '' && inputs.kosli_service_account != ''
         timeout-minutes: 2
-        uses: kosli-dev/configure-kosli-credentials@ac98db7276f728abb270d9a2205015d8900fe929 # unreleased: no version is tagged yet
+        uses: kosli-dev/configure-kosli-credentials@ac98db7276f728abb270d9a2205015d8900fe929 # v0.1.0
         with:
           host: ${{ inputs.kosli_host }}
           org: ${{ inputs.kosli_org }}
