@@ -14,7 +14,14 @@ WORKFLOWS = Path(__file__).resolve().parent.parent / ".github" / "workflows"
 KOSLI_JOBS = [
     ("base.yml", "terraform"),
     ("apply.yml", "reset-drift-detection"),
+    ("build-lambda.yml", "build"),
+    ("deploy-lambda.yml", "plan"),
 ]
+
+# The jobs whose Kosli commands are the point of the job, so a failed exchange
+# fails them. The plan of a Lambda deploy only reads from Kosli, to name a
+# commit in its summary, and goes on without.
+REPORTING_JOBS = [job for job in KOSLI_JOBS if job != ("deploy-lambda.yml", "plan")]
 
 API_KEY_SECRET = "${{ secrets.kosli_api_token }}"
 CREDENTIALS_ACTION = "kosli-dev/configure-kosli-credentials"
@@ -30,7 +37,8 @@ def _job(name, job_id):
 
 
 def _runs_kosli(step):
-    return re.search(r"^\s*kosli\s", step.get("run", ""), re.MULTILINE) is not None
+    # At the start of a line, after `env -u NAME`, or inside `$(`.
+    return re.search(r"(?:^|[\s(])kosli[ \t]+[a-z]", step.get("run", ""), re.MULTILINE) is not None
 
 
 def _exchanges_credentials(step):
@@ -39,7 +47,7 @@ def _exchanges_credentials(step):
 
 def _conditions(step):
     """The terms of a step's `if`, all of which must hold for it to run."""
-    return {term.strip() for term in step["if"].split("&&")}
+    return {term.strip() for term in step["if"].split("&&")} if "if" in step else set()
 
 
 def _api_key_variable(step):
@@ -158,7 +166,10 @@ class TestApiKeyReachesTheKosliCommands:
 
 
 class TestServiceAccountInput:
-    @pytest.mark.parametrize("workflow", ["plan.yml", "apply.yml", "base.yml"])
+    @pytest.mark.parametrize(
+        "workflow",
+        ["plan.yml", "apply.yml", "base.yml", "build-lambda.yml", "deploy-lambda.yml"],
+    )
     def test_is_optional_and_empty_by_default(self, workflow):
         # PyYAML reads the key `on` as the boolean True.
         inputs = _workflow(workflow)[True]["workflow_call"]["inputs"]
@@ -174,6 +185,13 @@ class TestServiceAccountInput:
 
         assert job["uses"] == "./.github/workflows/base.yml"
         assert job["with"]["kosli_service_account"] == SERVICE_ACCOUNT_INPUT
+
+    @pytest.mark.parametrize("workflow", ["build-lambda.yml", "deploy-lambda.yml"])
+    def test_api_key_secret_is_optional(self, workflow):
+        # A caller with a service account has no key to pass.
+        secrets = _workflow(workflow)[True]["workflow_call"]["secrets"]
+
+        assert not secrets["kosli_api_token"].get("required", False)
 
 
 @pytest.mark.parametrize("workflow,job_id", KOSLI_JOBS)
@@ -192,16 +210,10 @@ class TestServiceAccountSuppliesTheToken:
 
         assert without_a_fresh_token == []
 
-    def test_exchange_runs_when_the_commands_after_it_do_and_an_account_is_named(
-        self, workflow, job_id
-    ):
+    def test_job_exchanges_credentials(self, workflow, job_id):
         steps = _job(workflow, job_id)["steps"]
 
-        for exchange, command in zip(steps, steps[1:]):
-            if _exchanges_credentials(exchange):
-                assert _conditions(exchange) == _conditions(command) | {
-                    "inputs.kosli_service_account != ''"
-                }
+        assert any(_exchanges_credentials(step) for step in steps)
 
     def test_exchange_asks_for_the_callers_host_org_and_service_account(
         self, workflow, job_id
@@ -223,3 +235,85 @@ class TestServiceAccountSuppliesTheToken:
 
         for exchange in exchanges:
             assert re.fullmatch(rf"{CREDENTIALS_ACTION}@[0-9a-f]{{40}}", exchange["uses"])
+
+
+@pytest.mark.parametrize("workflow,job_id", REPORTING_JOBS)
+class TestExchangeInAJobThatReportsToKosli:
+    def test_runs_when_the_commands_after_it_do_and_an_account_is_named(
+        self, workflow, job_id
+    ):
+        steps = _job(workflow, job_id)["steps"]
+
+        for exchange, command in zip(steps, steps[1:]):
+            if _exchanges_credentials(exchange):
+                assert _conditions(exchange) == _conditions(command) | {
+                    "inputs.kosli_service_account != ''"
+                }
+
+    def test_fails_the_job_when_it_fails(self, workflow, job_id):
+        exchanges = [s for s in _job(workflow, job_id)["steps"] if _exchanges_credentials(s)]
+
+        assert not [exchange for exchange in exchanges if "continue-on-error" in exchange]
+
+
+class TestControlDecisionsOfALambdaBuild:
+    """build-lambda.yml hands its control decisions to a workflow in another
+    repository. A job cannot pass on a token it made, so that workflow makes
+    its own exchange."""
+
+    def _job(self):
+        return _job("build-lambda.yml", "attest-control-decisions")
+
+    def test_service_account_is_passed_on(self):
+        assert self._job()["with"]["service_account"] == SERVICE_ACCOUNT_INPUT
+
+    def test_api_key_is_still_passed_on(self):
+        assert self._job()["secrets"]["api_token"] == API_KEY_SECRET
+
+    def test_called_workflow_may_ask_for_an_identity_token(self):
+        # The called job asks for these two and no more. Without the first,
+        # GitHub refuses to start the caller's workflow.
+        assert self._job()["permissions"] == {"id-token": "write", "contents": "read"}
+
+    def test_called_workflow_is_pinned_to_a_commit(self):
+        assert re.fullmatch(
+            r"kosli-dev/sdlc-policies/\.github/workflows/evaluate-policy\.yml@[0-9a-f]{40}",
+            self._job()["uses"],
+        )
+
+
+class TestPlanOfALambdaDeploy:
+    """The plan reads one thing from Kosli, the commit of the running code,
+    for its summary. It has always gone on without when it had no key."""
+
+    def _steps(self):
+        return _job("deploy-lambda.yml", "plan")["steps"]
+
+    def _exchange(self):
+        (exchange,) = [s for s in self._steps() if _exchanges_credentials(s)]
+        return exchange
+
+    def test_exchange_runs_when_an_account_and_a_flow_are_named(self):
+        assert _conditions(self._exchange()) == {
+            "inputs.kosli_service_account != ''",
+            "inputs.kosli_flow != ''",
+        }
+
+    def test_failed_exchange_does_not_stop_the_deploy(self):
+        assert self._exchange()["continue-on-error"] is True
+
+    def test_cli_is_installed_for_a_key_or_a_service_account(self):
+        (setup,) = [s for s in self._steps() if "setup-cli-action" in s.get("uses", "")]
+
+        assert setup["if"] == (
+            "inputs.kosli_flow != '' && "
+            "(env.KOSLI_API_TOKEN != '' || inputs.kosli_service_account != '')"
+        )
+
+    def test_script_reads_a_token_that_may_be_unset(self):
+        # The script runs under `set -u`. With a service account and no
+        # exchange, or a failed one, nothing has set the variable.
+        (script,) = [s["run"] for s in self._steps() if _runs_kosli(s)]
+
+        assert "set -euo pipefail" in script
+        assert re.findall(r"\$\{?KOSLI_API_TOKEN[^\s\"]*", script) == ["${KOSLI_API_TOKEN:-}"] * 2
