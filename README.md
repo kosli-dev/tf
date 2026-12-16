@@ -114,6 +114,7 @@ Plus, for opting into Kosli attestation (see [Kosli attestation](#kosli-attestat
 | `kosli_host` | no | `https://app.kosli.com` | Kosli endpoint. |
 | `kosli_org` | no | `kosli` | Kosli organisation name. |
 | `kosli_cli_version` | no | `2.17.4` | Kosli CLI version to install. |
+| `kosli_service_account` | no | `""` | Kosli service account to act as through OIDC, in place of the `kosli_api_token` secret; see [Kosli credentials from OIDC](#kosli-credentials-from-oidc). |
 
 `apply.yml` also accepts `tf_state_file_name` (default `main.tfstate`) which names the state file
 under `terraform/<repo>/` in S3. This is used by `apply.yml`'s drift-plan housekeeping; see below.
@@ -175,7 +176,7 @@ image tag, which changes every run.
 
 | Secret | Required | Description |
 |---|---|---|
-| `kosli_api_token` | if `kosli_template_file` is set | Kosli API token for the attest steps. |
+| `kosli_api_token` | if `kosli_template_file` is set and `kosli_service_account` is not | Kosli API token for the attest steps. Not used when `kosli_service_account` is set. |
 | `kosli_github_token` | no (only `apply.yml`) | GitHub token used by `kosli attest pr github` to look up pull requests. When omitted, the pull-request attestation step is skipped. Typically passed as `${{ secrets.GITHUB_TOKEN }}` — in which case the **calling job must also declare `pull-requests: read`** in its `permissions:` block (see example below), otherwise the attestation step will fail with `Resource not accessible by integration`. |
 
 ### Timeouts
@@ -325,7 +326,9 @@ never applied with OIDC.
 ### Kosli attestation
 
 Both workflows can optionally attest each Terraform run to Kosli.  This is opt-in: provide a
-`kosli_template_file` input and pass the `kosli_api_token` secret, and the workflows will:
+`kosli_template_file` input and pass the `kosli_api_token` secret, or name a service account in
+its place (see [Kosli credentials from OIDC](#kosli-credentials-from-oidc)), and the workflows
+will:
 
 * create the Kosli flow `terraform-plan-<environment>-<repo>` (or `terraform-apply-<environment>-<repo>`) from your template,
 * begin a trail named after the commit SHA being acted on,
@@ -403,7 +406,61 @@ called job's `permissions:`, so both sides must grant `pull-requests: read` or t
 step fails with `Resource not accessible by integration`. Omit both if you don't need
 pull-request attestation — the step is skipped when `kosli_github_token` is not passed.
 
+#### Kosli credentials from OIDC
+
+`plan.yml` and `apply.yml` can authenticate to Kosli without a stored API key. Set
+`kosli_service_account` to the name of a Kosli service account and stop passing the
+`kosli_api_token` secret:
+
+```yaml
+    with:
+      # ...
+      kosli_template_file: kosli-apply-template.yml
+      kosli_service_account: github-ci
+    secrets:
+      kosli_github_token: ${{ secrets.GITHUB_TOKEN }}
+```
+
+The jobs then run [`kosli-dev/configure-kosli-credentials`][kosli-credentials], which exchanges
+the job's GitHub identity token for a Kosli access token that lasts five minutes. The caller
+needs:
+
+* `id-token: write` in the calling job's `permissions:`, which it already has for AWS.
+* A service account of that name in the org `kosli_org`, on every host in `kosli_host`, with a
+  trust rule that admits the job. [Setting up Kosli][kosli-credentials-setup] in the action's
+  README says how to make both. The identity token's `sub` is the calling repository's, not this
+  one's, and a pull request presents a different `sub` from a push to a branch, so a repository
+  that plans on pull requests and applies from `main` needs a rule for each. A rule for pull
+  requests admits every pull request in the repository; read the action's caution on that.
+* A role for the service account that may create flows and attest, which is Member. A Snapshotter
+  may not.
+* A `kosli_host` the action accepts: for each host, `https://` and the host name, with nothing
+  after it.
+
+How it behaves:
+
+* The token is exchanged just before each group of Kosli commands: after the plan, again after
+  the apply, which may have outlasted the first token, and once more in the `apply.yml` job that
+  attests the state file. No duration is asked for, so the trust rule needs no raised limit.
+* If an exchange fails, the job fails. There is no falling back to an API key. As with any Kosli
+  step that fails after the apply, the apply has happened by then and is left unattested.
+* If both `kosli_service_account` and `kosli_api_token` are given, the service account wins and
+  the key is not used.
+* With `kosli_service_account` empty nothing changes: the key is used as before, and when
+  `kosli_template_file` is empty too, every Kosli step is skipped.
+* The key is in the environment of every step, the plan and the apply included. The access token
+  is not: `KOSLI_API_TOKEN` is unset during the plan, and during the apply it holds a token that
+  expires within minutes. A configuration whose Terraform reads `KOSLI_API_TOKEN` from the job's
+  environment, for a provider say, should stay on the key.
+* `build-lambda.yml` and `deploy-lambda.yml` do not take `kosli_service_account`; they still need
+  the key.
+
+The action has had no release yet and its README says its behaviour may still change, so the
+workflows pin it to a commit.
+
 [drift-doc]: https://github.com/kosli-dev/knowledge-base/blob/main/drift-detection.md
+[kosli-credentials]: https://github.com/kosli-dev/configure-kosli-credentials
+[kosli-credentials-setup]: https://github.com/kosli-dev/configure-kosli-credentials#setting-up-kosli
 
 ## Configuration
 
