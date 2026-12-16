@@ -135,13 +135,28 @@ jobs:
     env:
       KOSLI_ORG: ${{ inputs.kosli_org }}
       KOSLI_HOST: ${{ inputs.kosli_host }}
-      KOSLI_API_TOKEN: ${{ secrets.kosli_api_token }}
       KOSLI_FLOW: ${{ needs.apply.outputs.kosli_flow }}
       KOSLI_TRAIL: ${{ needs.apply.outputs.kosli_trail }}
       COMMIT_ARG: ${{ inputs.pass_commit_to_kosli_commands && format('--commit {0}', inputs.ref) || '' }}
       GH_TOKEN: ${{ secrets.kosli_github_token }}
       STATE_DIR: terraform/${{ inputs.component_name || inputs.github_repository_name }}
     steps:
+      # KOSLI_API_TOKEN is deliberately not in the job's env above. This step
+      # is first so that every later step still sees the key, set or empty, as
+      # it did when the job's env carried it.
+      - name: Export Kosli API key
+        env:
+          API_KEY: ${{ secrets.kosli_api_token }}
+        run: |
+          # The delimiter form carries any value unchanged. The delimiter only
+          # has to differ from every line of the caller's own secret.
+          delimiter="kosli_api_key_${RANDOM}${RANDOM}${RANDOM}"
+          {
+            echo "KOSLI_API_TOKEN<<${delimiter}"
+            printf '%s\n' "$API_KEY"
+            echo "$delimiter"
+          } >> "$GITHUB_ENV"
+
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           repository: ${{ inputs.github_repository_to_checkout }}
