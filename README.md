@@ -408,9 +408,9 @@ pull-request attestation — the step is skipped when `kosli_github_token` is no
 
 #### Kosli credentials from OIDC
 
-`plan.yml` and `apply.yml` can authenticate to Kosli without a stored API key. Set
-`kosli_service_account` to the name of a Kosli service account and stop passing the
-`kosli_api_token` secret:
+`plan.yml`, `apply.yml`, `build-lambda.yml` and `deploy-lambda.yml` can authenticate to Kosli
+without a stored API key. Set `kosli_service_account` to the name of a Kosli service account and
+stop passing the `kosli_api_token` secret:
 
 ```yaml
     with:
@@ -452,8 +452,18 @@ How it behaves:
   is not: `KOSLI_API_TOKEN` is unset during the plan, and during the apply it holds a token that
   expires within minutes. A configuration whose Terraform reads `KOSLI_API_TOKEN` from the job's
   environment, for a provider say, should stay on the key.
-* `build-lambda.yml` and `deploy-lambda.yml` do not take `kosli_service_account`; they still need
-  the key.
+
+In the Lambda workflows:
+
+* `build-lambda.yml` makes one exchange, after the build and the tests and just before its Kosli
+  commands. Its `kosli_api_token` secret is no longer required.
+* The control decisions of a build are evaluated by a workflow in `kosli-dev/sdlc-policies`, one
+  job per control. A job cannot hand a token it made to a called workflow, so each of those jobs
+  makes its own exchange, as the same service account. They present the calling repository's
+  `sub`, like every other job here, so the same trust rule admits them.
+* `deploy-lambda.yml` only reads from Kosli, to name the commit each account runs in the plan's
+  summary. The plan has always gone on without a key, so a failed exchange does not stop the
+  deploy: the step is marked failed and the summary shows fingerprints only.
 
 The action has had no release yet and its README says its behaviour may still change, so the
 workflows pin it to a commit.
