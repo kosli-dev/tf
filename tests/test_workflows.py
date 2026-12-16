@@ -17,6 +17,8 @@ KOSLI_JOBS = [
 ]
 
 API_KEY_SECRET = "${{ secrets.kosli_api_token }}"
+CREDENTIALS_ACTION = "kosli-dev/configure-kosli-credentials"
+SERVICE_ACCOUNT_INPUT = "${{ inputs.kosli_service_account }}"
 
 
 def _workflow(name):
@@ -29,6 +31,15 @@ def _job(name, job_id):
 
 def _runs_kosli(step):
     return re.search(r"^\s*kosli\s", step.get("run", ""), re.MULTILINE) is not None
+
+
+def _exchanges_credentials(step):
+    return step.get("uses", "").startswith(CREDENTIALS_ACTION + "@")
+
+
+def _conditions(step):
+    """The terms of a step's `if`, all of which must hold for it to run."""
+    return {term.strip() for term in step["if"].split("&&")}
 
 
 def _api_key_variable(step):
@@ -103,6 +114,14 @@ class TestApiKeyReachesTheKosliCommands:
 
         assert API_KEY_SECRET in first["env"].values()
 
+    def test_first_step_runs_unless_a_service_account_is_named(self, workflow, job_id):
+        # Not on whether a template or a key was passed: without a service
+        # account the variable is always set, as it was in the job's env. With
+        # one, the key is never exported, so the service account wins.
+        first = _job(workflow, job_id)["steps"][0]
+
+        assert first["if"] == "inputs.kosli_service_account == ''"
+
     @pytest.mark.parametrize(
         "api_key",
         [
@@ -129,9 +148,78 @@ class TestApiKeyReachesTheKosliCommands:
     def test_no_env_block_defines_the_token(self, workflow, job_id):
         # A step's env beats a value written to GITHUB_ENV, and GitHub does not
         # document how the job's or the workflow's env ranks against one, so no
-        # env block may define the variable that the first step exports.
+        # env block may define the variable that the first step, or the
+        # exchange for a service account, exports.
         job = _job(workflow, job_id)
         env_blocks = [_workflow(workflow).get("env", {}), job.get("env", {})]
         env_blocks += [step.get("env", {}) for step in job["steps"]]
 
         assert not [env for env in env_blocks if "KOSLI_API_TOKEN" in env]
+
+
+class TestServiceAccountInput:
+    @pytest.mark.parametrize("workflow", ["plan.yml", "apply.yml", "base.yml"])
+    def test_is_optional_and_empty_by_default(self, workflow):
+        # PyYAML reads the key `on` as the boolean True.
+        inputs = _workflow(workflow)[True]["workflow_call"]["inputs"]
+        service_account = inputs["kosli_service_account"]
+
+        assert service_account["type"] == "string"
+        assert service_account["default"] == ""
+        assert not service_account.get("required", False)
+
+    @pytest.mark.parametrize("workflow,job_id", [("plan.yml", "plan"), ("apply.yml", "apply")])
+    def test_is_passed_on_to_the_base_workflow(self, workflow, job_id):
+        job = _job(workflow, job_id)
+
+        assert job["uses"] == "./.github/workflows/base.yml"
+        assert job["with"]["kosli_service_account"] == SERVICE_ACCOUNT_INPUT
+
+
+@pytest.mark.parametrize("workflow,job_id", KOSLI_JOBS)
+class TestServiceAccountSuppliesTheToken:
+    def test_every_run_of_kosli_commands_starts_with_an_exchange(self, workflow, job_id):
+        # The token lasts five minutes, so nothing that can take long, the
+        # apply above all, may sit between an exchange and a Kosli command.
+        steps = _job(workflow, job_id)["steps"]
+
+        without_a_fresh_token = [
+            step["name"]
+            for previous, step in zip(steps, steps[1:])
+            if _runs_kosli(step)
+            and not (_runs_kosli(previous) or _exchanges_credentials(previous))
+        ]
+
+        assert without_a_fresh_token == []
+
+    def test_exchange_runs_when_the_commands_after_it_do_and_an_account_is_named(
+        self, workflow, job_id
+    ):
+        steps = _job(workflow, job_id)["steps"]
+
+        for exchange, command in zip(steps, steps[1:]):
+            if _exchanges_credentials(exchange):
+                assert _conditions(exchange) == _conditions(command) | {
+                    "inputs.kosli_service_account != ''"
+                }
+
+    def test_exchange_asks_for_the_callers_host_org_and_service_account(
+        self, workflow, job_id
+    ):
+        exchanges = [s for s in _job(workflow, job_id)["steps"] if _exchanges_credentials(s)]
+
+        # And for no duration: the default lifetime needs no raised limit on
+        # the trust rule.
+        assert [exchange["with"] for exchange in exchanges] == [
+            {
+                "host": "${{ inputs.kosli_host }}",
+                "org": "${{ inputs.kosli_org }}",
+                "service-account": SERVICE_ACCOUNT_INPUT,
+            }
+        ] * len(exchanges)
+
+    def test_exchange_action_is_pinned_to_a_commit(self, workflow, job_id):
+        exchanges = [s for s in _job(workflow, job_id)["steps"] if _exchanges_credentials(s)]
+
+        for exchange in exchanges:
+            assert re.fullmatch(rf"{CREDENTIALS_ACTION}@[0-9a-f]{{40}}", exchange["uses"])

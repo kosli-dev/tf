@@ -50,6 +50,10 @@ on:
       kosli_cli_version:
         default: "latest"
         type: string
+      kosli_service_account:
+        description: "Kosli service account to act as, through an OIDC exchange by kosli-dev/configure-kosli-credentials, in place of the kosli_api_token secret. It needs a trust rule in Kosli that admits the calling job; see the README on Kosli credentials from OIDC. Empty uses the kosli_api_token secret."
+        default: ""
+        type: string
       checkov:
         description: "When true, scan the plan JSON with Checkov after the plan, upload the report, attest it to Kosli (when kosli_template_file is set) and, unless checkov_soft_fail is true, fail the job on any finding. See the README on Checkov scanning."
         default: false
@@ -68,7 +72,7 @@ on:
         type: number
     secrets:
       kosli_api_token:
-        description: "Kosli API token. Required when kosli_template_file is set."
+        description: "Kosli API token. Required when kosli_template_file is set and kosli_service_account is not. Not used when kosli_service_account is set."
         required: false
     outputs:
       kosli_flow:
@@ -104,6 +108,7 @@ jobs:
       kosli_org: ${{ inputs.kosli_org }}
       kosli_flow: terraform-plan-${{ inputs.environment }}-${{ inputs.component_name || github.event.repository.name }}
       kosli_cli_version: ${{ inputs.kosli_cli_version }}
+      kosli_service_account: ${{ inputs.kosli_service_account }}
       job_timeout_minutes: ${{ inputs.job_timeout_minutes }}
     secrets:
       kosli_api_token: ${{ secrets.kosli_api_token }}
