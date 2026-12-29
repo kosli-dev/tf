@@ -93,15 +93,15 @@ Both `plan.yml` and `apply.yml` accept the same core inputs:
 
 | Input | Required | Default | Description |
 |---|---|---|---|
-| `environment` | yes | | AWS profile name (e.g. `staging`, `production`) |
+| `environment` | yes | | AWS profile name (e.g. `staging`, `production`). Must start with a letter or digit and hold only letters, digits, `.`, `-` and `_` |
 | `aws_region` | yes | | AWS region (also used as `AWS_DEFAULT_REGION`) |
 | `aws_role_arn` | yes | | IAM role ARN for OIDC authentication |
 | `aws_role_duration` | no | `1200` | Role session duration in seconds |
 | `working_directory` | no | `./` | Directory containing Terraform config |
 | `tf_version` | no | `1.17.1` | Terraform version to install |
-| `tf_vars` | no | `""` | Extra env vars (one `KEY=VALUE` per line) exported before plan/apply; see [Supplying Terraform variables](#supplying-terraform-variables) |
+| `tf_vars` | no | `""` | `TF_VAR_<name>=<value>` and `TF_CLI_ARGS[_<command>]=<value>` lines exported before plan/apply; see [Supplying Terraform variables](#supplying-terraform-variables) |
 | `job_timeout_minutes` | no | `30` | Minutes before GitHub cancels the plan/apply job; see [Timeouts](#timeouts) |
-| `component_name` | no | `""` | Name of the thing being deployed; see [Component name](#component-name). Also accepted by `detect-drift.yml` |
+| `component_name` | no | `""` | Name of the thing being deployed, with the same characters as `environment`; see [Component name](#component-name). Also accepted by `detect-drift.yml` |
 | `checkov` | no | `false` | Scan the plan with Checkov; see [Checkov scanning](#checkov-scanning) |
 | `checkov_soft_fail` | no | `true` | Report Checkov findings without failing the job; see [Checkov scanning](#checkov-scanning) |
 | `checkov_version` | no | `3.4.3` | Checkov version to install |
@@ -127,9 +127,15 @@ one repository operates on a different repository's Terraform code.
 
 A variable declared in `variables.tf` with no default and no `.tfvars` entry would normally make
 Terraform prompt for a value on STDIN — which hangs in CI. Use the `tf_vars` input to inject values
-from the calling workflow. Each line is a `KEY=VALUE` pair exported into the job environment before
-plan/apply; because `tf` inherits the environment, any `TF_VAR_<name>` reaches Terraform as the
-value for variable `<name>`. Values must be single-line.
+from the calling workflow. Each line is exported into the job environment before plan/apply, and
+because `tf` inherits the environment, Terraform reads it. Two kinds of line are accepted:
+
+* `TF_VAR_<name>=<value>` sets Terraform variable `<name>`.
+* `TF_CLI_ARGS=<value>` or `TF_CLI_ARGS_<command>=<value>` adds flags to every Terraform command, or
+  to one command, for example `TF_CLI_ARGS_plan=-lock-timeout=5m`.
+
+Blank lines and lines starting with `#` are ignored. Any other line fails the job before plan or
+apply, and then nothing from `tf_vars` is exported. Values must be single-line.
 
 The common case is feeding a freshly built image tag into the apply. The build job pushes the image
 to ECR and outputs the tag; the apply job passes it through `tf_vars`:
@@ -515,6 +521,9 @@ In GitHub Actions, pass the `component_name` input instead. `plan.yml`, `apply.y
 
 Give `detect-drift.yml` the same `component_name` as `apply.yml`, so it reads the drift file
 `apply.yml` writes.
+
+`component_name`, like `environment`, must start with a letter or digit and hold only letters,
+digits, `.`, `-` and `_`. The plan or apply job fails before checkout if either does not.
 
 ### State locking
 

@@ -30,7 +30,7 @@ on:
         default: ${{ github.event.repository.name }}
         type: string
       component_name:
-        description: "Name of the thing being deployed. Used for the statefile path, the drift file path, and the Kosli flow name. Both paths are under terraform/<name>/. Empty keeps the repository-name defaults. Set it when one repository deploys several components, each with its own state."
+        description: "Name of the thing being deployed. Used for the statefile path, the drift file path, and the Kosli flow name. Both paths are under terraform/<name>/. Empty keeps the repository-name defaults. Set it when one repository deploys several components, each with its own state. Must start with a letter or digit and hold only letters, digits, '.', '-' and '_'."
         default: ""
         type: string
       ref:
@@ -38,7 +38,7 @@ on:
         default: ""
         type: string
       tf_vars:
-        description: "Extra environment variables, one KEY=VALUE per line, exported before plan/apply. To set Terraform variable `foo`, use `TF_VAR_foo=...`. Single-line values only."
+        description: "Terraform settings exported before plan/apply, one per line: `TF_VAR_<name>=<value>` sets Terraform variable `<name>`, and `TF_CLI_ARGS=<value>` or `TF_CLI_ARGS_<command>=<value>` adds command-line flags. Blank lines and lines starting with # are ignored; any other line fails the job. Single-line values only."
         default: ""
         type: string
       tf_state_file_name:
@@ -145,6 +145,9 @@ jobs:
       COMMIT_ARG: ${{ inputs.pass_commit_to_kosli_commands && format('--commit {0}', inputs.ref) || '' }}
       GH_TOKEN: ${{ secrets.kosli_github_token }}
       STATE_DIR: terraform/${{ inputs.component_name || inputs.github_repository_name }}
+      STATE_REGION: ${{ inputs.aws_region }}
+      STATE_FILE_NAME: ${{ inputs.tf_state_file_name }}
+      DRIFT_SHA: ${{ inputs.ref || github.event.pull_request.head.sha || github.sha }}
     steps:
       # KOSLI_API_TOKEN is deliberately not in the job's env above. With
       # kosli_service_account set, configure-kosli-credentials supplies the
@@ -187,13 +190,13 @@ jobs:
       - name: Compute state bucket name
         run: |
           ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
-          HASH=$(printf '%s-%s' "$ACCOUNT_ID" "${{ inputs.aws_region }}" | sha1sum | cut -d' ' -f1)
+          HASH=$(printf '%s-%s' "$ACCOUNT_ID" "$STATE_REGION" | sha1sum | cut -d' ' -f1)
           echo "S3_BUCKET=terraform-state-${HASH}" >> "$GITHUB_ENV"
           echo "AWS_ACCOUNT_ID=${ACCOUNT_ID}" >> "$GITHUB_ENV"
 
       - name: Create drift plan
         run: |
-          jq -n --arg sha "${{ inputs.ref || github.event.pull_request.head.sha || github.sha }}" --arg account "$AWS_ACCOUNT_ID" '{sha: $sha, drift: false, aws_account_id: $account}' > /tmp/drift.plan.json
+          jq -n --arg sha "$DRIFT_SHA" --arg account "$AWS_ACCOUNT_ID" '{sha: $sha, drift: false, aws_account_id: $account}' > /tmp/drift.plan.json
 
       - name: Upload drift plan to S3
         run: |
@@ -216,8 +219,8 @@ jobs:
         if: inputs.kosli_template_file != ''
         run: |
           aws s3 cp \
-            "s3://${S3_BUCKET}/${STATE_DIR}/${{ inputs.tf_state_file_name }}" \
-            "/tmp/${{ inputs.tf_state_file_name }}"
+            "s3://${S3_BUCKET}/${STATE_DIR}/${STATE_FILE_NAME}" \
+            "/tmp/${STATE_FILE_NAME}"
 
       # A token cannot pass from the apply job to this one, so this job makes
       # an exchange of its own, just before the commands that use the token.
@@ -236,7 +239,7 @@ jobs:
         if: inputs.kosli_template_file != ''
         run: |
           # shellcheck disable=SC2086
-          kosli attest artifact "/tmp/${{ inputs.tf_state_file_name }}" --artifact-type file --name terraform-state $COMMIT_ARG
+          kosli attest artifact "/tmp/${STATE_FILE_NAME}" --artifact-type file --name terraform-state $COMMIT_ARG
 
       - name: Kosli attest drift plan
         if: inputs.kosli_template_file != ''

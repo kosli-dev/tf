@@ -30,11 +30,11 @@ on:
         default: ""
         type: string
       tf_vars:
-        description: "Extra environment variables, one KEY=VALUE per line, exported before plan. To set Terraform variable `foo`, use `TF_VAR_foo=...`. Single-line values only."
+        description: "Terraform settings exported before plan, one per line: `TF_VAR_<name>=<value>` sets Terraform variable `<name>`, and `TF_CLI_ARGS=<value>` or `TF_CLI_ARGS_<command>=<value>` adds command-line flags. Blank lines and lines starting with # are ignored; any other line fails the job. Single-line values only."
         default: ""
         type: string
       component_name:
-        description: "Name of the thing being deployed. Used for the statefile path (terraform/<name>/) and the Kosli flow name. Empty keeps the repository-name defaults. Set it when one repository deploys several components, each with its own state."
+        description: "Name of the thing being deployed. Used for the statefile path (terraform/<name>/) and the Kosli flow name. Empty keeps the repository-name defaults. Set it when one repository deploys several components, each with its own state. Must start with a letter or digit and hold only letters, digits, '.', '-' and '_'."
         default: ""
         type: string
       kosli_template_file:
