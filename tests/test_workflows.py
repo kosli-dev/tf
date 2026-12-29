@@ -1,4 +1,4 @@
-"""Tests for how the reusable workflows give the Kosli CLI its credentials."""
+"""Tests for the reusable workflows."""
 
 import os
 import re
@@ -317,3 +317,278 @@ class TestPlanOfALambdaDeploy:
 
         assert "set -euo pipefail" in script
         assert re.findall(r"\$\{?KOSLI_API_TOKEN[^\s\"]*", script) == ["${KOSLI_API_TOKEN:-}"] * 2
+
+
+ALL_WORKFLOWS = sorted(p.name for p in WORKFLOWS.iterdir() if p.suffix in (".yml", ".yaml"))
+
+
+@pytest.mark.parametrize("name", ALL_WORKFLOWS)
+def test_no_script_has_an_expression_pasted_into_it(name):
+    pasted = [
+        (job_id, step.get("name", step.get("uses")))
+        for job_id, job in _workflow(name)["jobs"].items()
+        for step in job.get("steps", [])
+        if "${{" in step.get("run", "")
+    ]
+
+    assert pasted == []
+
+
+SCRIPT_INPUTS = {
+    "base.yml": {
+        "environment": "${{ inputs.environment }}",
+        "COMPONENT_NAME": "${{ inputs.component_name }}",
+        "SHA": "${{ github.event.pull_request.head.sha }}",
+        "TF_VARS": "${{ inputs.tf_vars }}",
+        "TRAIL_TEMPLATE_FILE": "${{ inputs.kosli_template_file }}",
+    },
+    "apply.yml": {
+        "STATE_REGION": "${{ inputs.aws_region }}",
+        "STATE_FILE_NAME": "${{ inputs.tf_state_file_name }}",
+        "DRIFT_SHA": "${{ inputs.ref || github.event.pull_request.head.sha || github.sha }}",
+    },
+    "build-lambda.yml": {
+        "PACKAGE_NAME": "${{ inputs.package_name }}",
+        "SYFT": "${{ steps.syft.outputs.cmd }}",
+    },
+    "detect-drift.yml": {
+        "STATE_REGION": "${{ inputs.aws_region }}",
+        "environment": "${{ inputs.environment }}",
+        "BASELINE_SHA": "${{ needs.fetch-baseline.outputs.sha }}",
+    },
+}
+
+
+def _reads(script, name):
+    """Whether a script reads a variable before setting it itself."""
+    first = re.search(rf"\$\{{?{name}\b|(?<![\w$]){name}=", script)
+    return first is not None and first.group().startswith("$")
+
+
+@pytest.mark.parametrize(
+    "workflow,name", [(w, n) for w, names in SCRIPT_INPUTS.items() for n in names]
+)
+def test_scripts_are_given_the_values_they_read(workflow, name):
+    expected = SCRIPT_INPUTS[workflow][name]
+    workflow_env = _workflow(workflow).get("env") or {}
+    given = [
+        (job_id, step.get("name"), {**(job.get("env") or {}), **(step.get("env") or {})})
+        for job_id, job in _workflow(workflow)["jobs"].items()
+        for step in job.get("steps", [])
+        if _reads(step.get("run", ""), name)
+    ]
+
+    assert given
+    assert [
+        (job_id, step)
+        for job_id, step, env in given
+        if {**workflow_env, **env}.get(name) != expected
+    ] == []
+
+
+def _base_step(name):
+    (step,) = [s for s in _job("base.yml", "terraform")["steps"] if s.get("name") == name]
+    return step
+
+
+def _run_script(step, env, tmp_path):
+    """Run a step's script and return the finished process and GITHUB_ENV bytes."""
+    env_file = tmp_path / "github_env"
+    env_file.touch()
+    result = subprocess.run(
+        ["bash", "-e", "-c", step["run"]],
+        env={"PATH": os.environ["PATH"], "GITHUB_ENV": str(env_file), **env},
+        capture_output=True,
+        text=True,
+    )
+    return result, env_file.read_bytes()
+
+
+EXAMPLE_ENVIRONMENTS = [
+    "staging", "prod", "prod-eu", "dev", "eu-west-1", "team_a",
+    "app.v2", "Sandbox", "sandbox", "beta", "9lives",
+]
+
+REAL_COMPONENT_NAMES = [
+    "", "web", "dashboard", "creator", "www.kosli.com", "differ", "languages-start-points",
+]
+
+ODD_NAMES = [
+    "my env",
+    "a;b",
+    "prod;id",
+    "$(id)",
+    "`id`",
+    "prod\nid",
+    "prod\n",
+    "\nprod",
+    "../x",
+    ".x",
+    "a/b",
+    "-x",
+    "_x",
+    "a\rb",
+    "PATH=/x",
+]
+
+
+class TestCheckInputs:
+    def test_is_the_second_step(self):
+        assert _job("base.yml", "terraform")["steps"][1]["name"] == "Check inputs"
+
+    def test_always_runs(self):
+        assert "if" not in _base_step("Check inputs")
+
+    @pytest.mark.parametrize("environment", EXAMPLE_ENVIRONMENTS)
+    @pytest.mark.parametrize("component_name", REAL_COMPONENT_NAMES)
+    def test_passes_the_values_in_use(self, environment, component_name, tmp_path):
+        result, exported = _run_script(
+            _base_step("Check inputs"),
+            {"environment": environment, "COMPONENT_NAME": component_name},
+            tmp_path,
+        )
+
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert exported == b""
+
+    @pytest.mark.parametrize("environment", ODD_NAMES + [""])
+    def test_fails_on_an_environment_that_is_not_a_plain_name(self, environment, tmp_path):
+        result, _ = _run_script(
+            _base_step("Check inputs"),
+            {"environment": environment, "COMPONENT_NAME": ""},
+            tmp_path,
+        )
+
+        assert result.returncode != 0
+        assert "environment must" in result.stdout
+
+    @pytest.mark.parametrize("component_name", ODD_NAMES)
+    def test_fails_on_a_component_name_that_is_not_a_plain_name(
+        self, component_name, tmp_path
+    ):
+        result, _ = _run_script(
+            _base_step("Check inputs"),
+            {"environment": "staging", "COMPONENT_NAME": component_name},
+            tmp_path,
+        )
+
+        assert result.returncode != 0
+        assert "component_name must" in result.stdout
+
+    @pytest.mark.parametrize("value", ["$(id)", "prod\nPATH=/x", "a;b"])
+    def test_does_not_print_the_environment_value(self, value, tmp_path):
+        result, _ = _run_script(
+            _base_step("Check inputs"),
+            {"environment": value, "COMPONENT_NAME": ""},
+            tmp_path,
+        )
+
+        assert result.returncode != 0
+        assert value not in result.stdout + result.stderr
+
+    @pytest.mark.parametrize("value", ["$(id)", "svc\nPATH=/x", "a;b"])
+    def test_does_not_print_the_component_name_value(self, value, tmp_path):
+        result, _ = _run_script(
+            _base_step("Check inputs"),
+            {"environment": "prod", "COMPONENT_NAME": value},
+            tmp_path,
+        )
+
+        assert result.returncode != 0
+        assert "component_name must" in result.stdout
+        assert value not in result.stdout + result.stderr
+
+
+class TestComponentName:
+    @pytest.mark.parametrize(
+        "component_name",
+        [
+            "svc\nPATH=/somewhere/bin",
+            "svc\nBASH_ENV=/somewhere/env.sh",
+            "svc\nTF_VAR_x<<EOF\nline\nEOF",
+        ],
+    )
+    def test_sets_nothing_but_the_component_name(self, component_name, tmp_path):
+        env = {"environment": "staging", "COMPONENT_NAME": component_name}
+        steps = [
+            s
+            for s in _job("base.yml", "terraform")["steps"]
+            if s.get("name") in ("Check inputs", "Export component name")
+        ]
+        exported = b""
+        for step in steps:
+            result, exported = _run_script(step, env, tmp_path)
+            if result.returncode != 0:
+                break
+
+        assert set(_read_env_file(exported.decode())) <= {"TF_COMPONENT_NAME"}
+
+
+class TestTerraformVariables:
+    @pytest.mark.parametrize(
+        "tf_vars,exported",
+        [
+            (
+                "TF_VAR_TAGGED_IMAGE=123456789012.dkr.ecr.eu-central-1.amazonaws.com/example:latest",
+                {"TF_VAR_TAGGED_IMAGE": "123456789012.dkr.ecr.eu-central-1.amazonaws.com/example:latest"},
+            ),
+            (
+                "TF_VAR_TAGGED_IMAGE=123456789012.dkr.ecr.eu-central-1.amazonaws.com/service:1a2b3c4"
+                "@sha256:" + "0" * 64 + "\n",
+                {
+                    "TF_VAR_TAGGED_IMAGE": "123456789012.dkr.ecr.eu-central-1.amazonaws.com/service:1a2b3c4"
+                    "@sha256:" + "0" * 64
+                },
+            ),
+            (
+                "TF_VAR_role_name=ExampleRole\n",
+                {"TF_VAR_role_name": "ExampleRole"},
+            ),
+            ("TF_CLI_ARGS_plan=-lock-timeout=5m", {"TF_CLI_ARGS_plan": "-lock-timeout=5m"}),
+            ("TF_CLI_ARGS_apply=-lock-timeout=5m", {"TF_CLI_ARGS_apply": "-lock-timeout=5m"}),
+            ("TF_CLI_ARGS=-no-color", {"TF_CLI_ARGS": "-no-color"}),
+            ("TF_CLI_ARGS_state_list=-id=x", {"TF_CLI_ARGS_state_list": "-id=x"}),
+            ("\n\nTF_VAR_a=1\n\n   \nTF_VAR_b=2\n", {"TF_VAR_a": "1", "TF_VAR_b": "2"}),
+            ("# image\nTF_VAR_a=1", {"TF_VAR_a": "1"}),
+            ("TF_VAR_a=1\r\nTF_VAR_b=2\r\n", {"TF_VAR_a": "1", "TF_VAR_b": "2"}),
+            ("TF_VAR_a=1\r\n\r\n#x\r\n", {"TF_VAR_a": "1"}),
+            ("TF_VAR_x=a<<b", {"TF_VAR_x": "a<<b"}),
+            ("TF_VAR_a=", {"TF_VAR_a": ""}),
+            ("TF_VAR_my-var=1", {"TF_VAR_my-var": "1"}),
+            ("TF_VAR_a=$(id) `id` \"; x", {"TF_VAR_a": "$(id) `id` \"; x"}),
+        ],
+    )
+    def test_exports_terraform_variables(self, tf_vars, exported, tmp_path):
+        result, written = _run_script(
+            _base_step("Export Terraform variables"), {"TF_VARS": tf_vars}, tmp_path
+        )
+
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert b"\r" not in written
+        assert _read_env_file(written.decode()) == exported
+
+    @pytest.mark.parametrize(
+        "tf_vars",
+        [
+            "TF_VAR_ok=1\nPATH=/somewhere/bin",
+            "BASH_ENV=/somewhere/env.sh",
+            "TF_VAR_multi<<EOF\nline1\nEOF",
+            "TF_VAR_ok=1\r\nPATH=/somewhere/bin\r\n",
+            "  TF_VAR_a=1",
+            "tf_var_a=1",
+            "TF_VAR_=1",
+            "TF_VAR_a b=1",
+            "TF_CLI_ARGSX=1",
+            "TF_VAR_a",
+            "environment=prod",
+            "TF_VAR_ok=1\nenvironment=prod\nTF_VAR_also_ok=2",
+        ],
+    )
+    def test_refuses_anything_else_and_exports_nothing(self, tf_vars, tmp_path):
+        result, written = _run_script(
+            _base_step("Export Terraform variables"), {"TF_VARS": tf_vars}, tmp_path
+        )
+
+        assert result.returncode != 0
+        assert "tf_vars line" in result.stdout
+        assert written == b""

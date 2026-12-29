@@ -52,11 +52,11 @@ on:
         default: ${{ github.repository }}
         type: string
       tf_vars:
-        description: "Extra environment variables, one KEY=VALUE per line, exported before plan/apply. To set Terraform variable `foo`, use `TF_VAR_foo=...`. Single-line values only."
+        description: "Terraform settings exported before plan/apply, one per line: `TF_VAR_<name>=<value>` sets Terraform variable `<name>`, and `TF_CLI_ARGS=<value>` or `TF_CLI_ARGS_<command>=<value>` adds command-line flags. Blank lines and lines starting with # are ignored; any other line fails the job. Single-line values only."
         default: ""
         type: string
       component_name:
-        description: "Name of the thing being deployed, used for the statefile path terraform/<name>/. Empty uses the checked-out repository's name. Set it when one repository deploys several components, each with its own state."
+        description: "Name of the thing being deployed, used for the statefile path terraform/<name>/. Empty uses the checked-out repository's name. Set it when one repository deploys several components, each with its own state. Must start with a letter or digit and hold only letters, digits, '.', '-' and '_'."
         default: ""
         type: string
       kosli_template_file:
@@ -109,6 +109,7 @@ jobs:
     env:
       AWS_DEFAULT_REGION: ${{ inputs.aws_region }}
       environment: ${{ inputs.environment }}
+      TRAIL_TEMPLATE_FILE: ${{ inputs.kosli_template_file }}
       KOSLI_ORG: ${{ inputs.kosli_org }}
       KOSLI_HOST: ${{ inputs.kosli_host }}
       KOSLI_FLOW: ${{ inputs.kosli_flow }}
@@ -145,6 +146,20 @@ jobs:
             echo "$delimiter"
           } >> "$GITHUB_ENV"
 
+      - name: Check inputs
+        env:
+          COMPONENT_NAME: ${{ inputs.component_name }}
+        run: |
+          name='^[A-Za-z0-9][A-Za-z0-9._-]*$'
+          if [[ ! "$environment" =~ $name ]]; then
+            echo "::error::environment must start with a letter or digit and hold only letters, digits, '.', '-' and '_'"
+            exit 1
+          fi
+          if [[ -n "$COMPONENT_NAME" && ! "$COMPONENT_NAME" =~ $name ]]; then
+            echo "::error::component_name must start with a letter or digit and hold only letters, digits, '.', '-' and '_'"
+            exit 1
+          fi
+
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           repository: ${{ inputs.github_repository_to_checkout }}
@@ -154,8 +169,9 @@ jobs:
         id: commit
         # On a pull_request event the checkout is the synthetic merge commit,
         # which does not outlive the PR, so record the PR head commit instead.
+        env:
+          SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          SHA="${{ github.event.pull_request.head.sha }}"
           if [ -z "$SHA" ]; then
             SHA=$(git rev-parse HEAD)
           fi
@@ -221,7 +237,30 @@ jobs:
         if: inputs.tf_vars != ''
         env:
           TF_VARS: ${{ inputs.tf_vars }}
-        run: printf '%s\n' "$TF_VARS" >> "$GITHUB_ENV"
+        run: |
+          allowed='^(TF_VAR_[A-Za-z0-9_-]+|TF_CLI_ARGS(_[a-z_]+)?)='
+          lines=()
+          bad=0
+          n=0
+          while IFS= read -r line; do
+            n=$((n + 1))
+            line=${line%$'\r'}
+            if [[ -z "${line//[[:space:]]/}" || "$line" == '#'* ]]; then
+              continue
+            fi
+            if [[ "$line" =~ $allowed ]]; then
+              lines+=("$line")
+            else
+              echo "::error::tf_vars line ${n} must be TF_VAR_<name>=<value> or TF_CLI_ARGS[_<command>]=<value>"
+              bad=1
+            fi
+          done <<< "$TF_VARS"
+          if [ "$bad" -ne 0 ]; then
+            exit 1
+          fi
+          if [ "${#lines[@]}" -gt 0 ]; then
+            printf '%s\n' "${lines[@]}" >> "$GITHUB_ENV"
+          fi
 
       - name: Plan
         working-directory: ${{ inputs.working_directory }}
@@ -229,7 +268,7 @@ jobs:
 
       - name: Show plan
         working-directory: ${{ inputs.working_directory }}
-        run: tf show -no-color /tmp/${{ inputs.environment }}.tfplan > /tmp/${{ inputs.environment }}.plan.txt
+        run: tf show -no-color "/tmp/${environment}.tfplan" > "/tmp/${environment}.plan.txt"
 
       - name: Plan summary
         id: plan-summary
@@ -237,7 +276,7 @@ jobs:
           # A plan that changes only outputs has neither a "Plan:" line nor
           # "No changes.", so fall back to the outputs header and then to a
           # generic message rather than letting grep fail the step.
-          plan=/tmp/${{ inputs.environment }}.plan.txt
+          plan="/tmp/${environment}.plan.txt"
           line=$(grep -E 'No changes\.|Plan: ' "$plan" || true)
           if [ -z "$line" ]; then
             line=$(grep -E 'Changes to Outputs:' "$plan" || true)
@@ -259,7 +298,7 @@ jobs:
             fi
           }
           {
-            echo "### ${{ inputs.environment }}"
+            echo "### ${environment}"
             echo "$line"
             section Add 'will be created'
             section Change 'will be updated in-place'
@@ -293,7 +332,7 @@ jobs:
           REPORT_TXT: /tmp/${{ inputs.environment }}.checkov.txt
           REPORT_JSON: /tmp/${{ inputs.environment }}.checkov.json
         run: |
-          tf show -json /tmp/${{ inputs.environment }}.tfplan > "$PLAN_JSON"
+          tf show -json "/tmp/${environment}.tfplan" > "$PLAN_JSON"
           # Always --soft-fail here so the report is produced and attested
           # whatever it says; the "Checkov gate" step decides whether the job
           # fails. --quiet --compact keep the JSON, which Kosli caps at 1MB, to
@@ -353,7 +392,7 @@ jobs:
           skipped=$(jq '(.summary // .) | .skipped' "$REPORT_JSON")
           parsing_errors=$(jq '(.summary // .) | .parsing_errors' "$REPORT_JSON")
           {
-            echo "### ${{ inputs.environment }} (checkov)"
+            echo "### ${environment} (checkov)"
             echo "Passed: ${passed}, Failed: ${failed}, Skipped: ${skipped}, Parsing errors: ${parsing_errors}"
             if [ "$failed" -gt 0 ] || [ "$parsing_errors" -gt 0 ]; then
               echo '<details><summary>Findings</summary>'
@@ -401,19 +440,19 @@ jobs:
 
       - name: Kosli create flow
         if: inputs.kosli_template_file != ''
-        run: kosli create flow "$KOSLI_FLOW" --template-file "${{ inputs.kosli_template_file }}"
+        run: kosli create flow "$KOSLI_FLOW" --template-file "$TRAIL_TEMPLATE_FILE"
 
       - name: Kosli begin trail
         if: inputs.kosli_template_file != ''
         run: |
           # shellcheck disable=SC2086
-          kosli begin trail "$KOSLI_TRAIL" --template-file "${{ inputs.kosli_template_file }}" $COMMIT_ARG
+          kosli begin trail "$KOSLI_TRAIL" --template-file "$TRAIL_TEMPLATE_FILE" $COMMIT_ARG
 
       - name: Kosli attest plan
         if: inputs.kosli_template_file != ''
         run: |
           # shellcheck disable=SC2086
-          kosli attest generic --name terraform-plan --attachments /tmp/${{ inputs.environment }}.plan.txt $COMMIT_ARG
+          kosli attest generic --name terraform-plan --attachments "/tmp/${environment}.plan.txt" $COMMIT_ARG
 
       # The checkov custom attestation type (managed in terraform-kosli-app)
       # evaluates the report, so the trail is non-compliant on any finding
@@ -444,7 +483,7 @@ jobs:
           if [ "$FAILED" -eq 0 ] && [ "$PARSING_ERRORS" -eq 0 ]; then
             exit 0
           fi
-          message="Checkov: ${FAILED} failed check(s) and ${PARSING_ERRORS} parsing error(s) in ${{ inputs.environment }}"
+          message="Checkov: ${FAILED} failed check(s) and ${PARSING_ERRORS} parsing error(s) in ${environment}"
           if [ "$SOFT_FAIL" = "true" ]; then
             echo "::warning::${message}; not failing the job because checkov_soft_fail is true"
             exit 0
@@ -456,14 +495,14 @@ jobs:
         shell: bash
         if: inputs.tf_apply
         working-directory: ${{ inputs.working_directory }}
-        run: tf apply -no-color 2>&1 | tee /tmp/${{ inputs.environment }}.apply.txt
+        run: tf apply -no-color 2>&1 | tee "/tmp/${environment}.apply.txt"
 
       - name: Apply summary
         if: inputs.tf_apply
         run: |
-          line=$(grep -E 'Apply complete!' /tmp/${{ inputs.environment }}.apply.txt)
+          line=$(grep -E 'Apply complete!' "/tmp/${environment}.apply.txt")
           {
-            echo "### ${{ inputs.environment }} (apply)"
+            echo "### ${environment} (apply)"
             echo "$line"
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -491,4 +530,4 @@ jobs:
         if: inputs.tf_apply && inputs.kosli_template_file != ''
         run: |
           # shellcheck disable=SC2086
-          kosli attest generic --name terraform-apply --attachments /tmp/${{ inputs.environment }}.apply.txt $COMMIT_ARG
+          kosli attest generic --name terraform-apply --attachments "/tmp/${environment}.apply.txt" $COMMIT_ARG

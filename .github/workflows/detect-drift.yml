@@ -22,7 +22,7 @@ on:
         required: true
         type: string
       tf_vars:
-        description: "Extra environment variables, one KEY=VALUE per line, exported before the drift plan. To set Terraform variable `foo`, use `TF_VAR_foo=...`. Single-line values only. Note: for per-build values (e.g. an image tag) give the variable a default in variables.tf instead, otherwise drift detection reports false drift."
+        description: "Terraform settings exported before the drift plan, one per line: `TF_VAR_<name>=<value>` sets Terraform variable `<name>`, and `TF_CLI_ARGS=<value>` or `TF_CLI_ARGS_<command>=<value>` adds command-line flags. Blank lines and lines starting with # are ignored; any other line fails the job. Single-line values only. Note: for per-build values (e.g. an image tag) give the variable a default in variables.tf instead, otherwise drift detection reports false drift."
         default: ""
         type: string
       job_timeout_minutes:
@@ -30,7 +30,7 @@ on:
         default: 30
         type: number
       component_name:
-        description: "Name of the thing being deployed. Used for the statefile and drift file paths, terraform/<name>/. Empty uses the repository name. Must match the component_name the apply workflow was given."
+        description: "Name of the thing being deployed. Used for the statefile and drift file paths, terraform/<name>/. Empty uses the repository name. Must match the component_name the apply workflow was given. Must start with a letter or digit and hold only letters, digits, '.', '-' and '_'."
         default: ""
         type: string
 
@@ -42,6 +42,8 @@ concurrency:
 
 env:
   STATE_DIR: terraform/${{ inputs.component_name || github.event.repository.name }}
+  STATE_REGION: ${{ inputs.aws_region }}
+  environment: ${{ inputs.environment }}
 
 jobs:
   fetch-baseline:
@@ -71,7 +73,7 @@ jobs:
       - name: Compute state bucket name
         run: |
           ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
-          HASH=$(printf '%s-%s' "$ACCOUNT_ID" "${{ inputs.aws_region }}" | sha1sum | cut -d' ' -f1)
+          HASH=$(printf '%s-%s' "$ACCOUNT_ID" "$STATE_REGION" | sha1sum | cut -d' ' -f1)
           echo "S3_BUCKET=terraform-state-${HASH}" >> "$GITHUB_ENV"
 
       - name: Check baseline exists
@@ -96,7 +98,7 @@ jobs:
             echo "drift=${DRIFT}"
           } >> "$GITHUB_OUTPUT"
           {
-            echo "### ${{ inputs.environment }} (baseline)"
+            echo "### ${environment} (baseline)"
             echo "sha: \`${SHA}\`"
             echo "drift: \`${DRIFT}\`"
           } >> "$GITHUB_STEP_SUMMARY"
@@ -133,6 +135,8 @@ jobs:
     permissions:
       id-token: write
       contents: read
+    env:
+      BASELINE_SHA: ${{ needs.fetch-baseline.outputs.sha }}
     steps:
       - name: Configure AWS credentials
         timeout-minutes: 2
@@ -148,14 +152,14 @@ jobs:
       - name: Compute state bucket name
         run: |
           ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
-          HASH=$(printf '%s-%s' "$ACCOUNT_ID" "${{ inputs.aws_region }}" | sha1sum | cut -d' ' -f1)
+          HASH=$(printf '%s-%s' "$ACCOUNT_ID" "$STATE_REGION" | sha1sum | cut -d' ' -f1)
           echo "S3_BUCKET=terraform-state-${HASH}" >> "$GITHUB_ENV"
           echo "AWS_ACCOUNT_ID=${ACCOUNT_ID}" >> "$GITHUB_ENV"
 
       - name: Build drift plan
         run: |
           TIMESTAMP=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-          jq -n --arg sha "${{ needs.fetch-baseline.outputs.sha }}" --arg drift "$TIMESTAMP" --arg account "$AWS_ACCOUNT_ID" \
+          jq -n --arg sha "$BASELINE_SHA" --arg drift "$TIMESTAMP" --arg account "$AWS_ACCOUNT_ID" \
             '{sha: $sha, drift: $drift, aws_account_id: $account}' > /tmp/drift.plan.json
           echo "DRIFT_TIMESTAMP=${TIMESTAMP}" >> "$GITHUB_ENV"
 
@@ -165,16 +169,18 @@ jobs:
 
       - name: Drift summary
         run: |
-          echo "### ${{ inputs.environment }} (drift detected)" >> "$GITHUB_STEP_SUMMARY"
-          echo "Drift detected at \`${DRIFT_TIMESTAMP}\` against sha \`${{ needs.fetch-baseline.outputs.sha }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "### ${environment} (drift detected)" >> "$GITHUB_STEP_SUMMARY"
+          echo "Drift detected at \`${DRIFT_TIMESTAMP}\` against sha \`${BASELINE_SHA}\`" >> "$GITHUB_STEP_SUMMARY"
 
   no-drift-summary:
     needs: [fetch-baseline, plan]
     if: needs.plan.outputs.has_changes == 'false'
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    env:
+      BASELINE_SHA: ${{ needs.fetch-baseline.outputs.sha }}
     steps:
       - name: No-drift summary
         run: |
-          echo "### ${{ inputs.environment }} (no drift)" >> "$GITHUB_STEP_SUMMARY"
-          echo "Plan against sha \`${{ needs.fetch-baseline.outputs.sha }}\` showed no changes." >> "$GITHUB_STEP_SUMMARY"
+          echo "### ${environment} (no drift)" >> "$GITHUB_STEP_SUMMARY"
+          echo "Plan against sha \`${BASELINE_SHA}\` showed no changes." >> "$GITHUB_STEP_SUMMARY"

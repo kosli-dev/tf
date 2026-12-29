@@ -118,6 +118,7 @@ jobs:
       KOSLI_HOST: ${{ inputs.kosli_host }}
       KOSLI_FLOW: ${{ github.event.repository.name }}-${{ inputs.package_name }}
       SOURCE_PATH: ${{ inputs.source_path }}
+      PACKAGE_NAME: ${{ inputs.package_name }}
       PYTHON_VERSION: ${{ inputs.python_version }}
       # Fixed timestamps and file order make the zip byte-for-byte reproducible,
       # so a re-run builds the same fingerprint the bucket already holds.
@@ -378,7 +379,7 @@ jobs:
           BUCKET: ${{ inputs.package_bucket }}
           FINGERPRINT: ${{ steps.package.outputs.fingerprint }}
         run: |
-          key="${GITHUB_REPOSITORY#*/}/${{ inputs.package_name }}/$SOURCE_SHA/$FINGERPRINT.zip"
+          key="${GITHUB_REPOSITORY#*/}/${PACKAGE_NAME}/$SOURCE_SHA/$FINGERPRINT.zip"
           echo "s3_key=$key" >> "$GITHUB_OUTPUT"
           if aws s3api put-object --bucket "$BUCKET" --key "$key" \
                --body "$RUNNER_TEMP/package.zip" --if-none-match '*' \
@@ -400,8 +401,10 @@ jobs:
       # Of the installed package directory, whose dist-info records each
       # dependency's version and licence.
       - name: Generate the SBOM
+        env:
+          SYFT: ${{ steps.syft.outputs.cmd }}
         run: |
-          "${{ steps.syft.outputs.cmd }}" -q "dir:$BUILD_DIR" -o cyclonedx-json=sbom.json
+          "$SYFT" -q "dir:$BUILD_DIR" -o cyclonedx-json=sbom.json
           jq -e '{components: [(.components // [])[] | {name, version, purl, licenses}]}' sbom.json > sbom-components.json
           jq -Rs '{content: .}' requirements-lock.txt > requirements-lock.json
 
@@ -447,7 +450,7 @@ jobs:
           kosli create attestation-type kosli-dependency-runtime \
             --description "The Lambda runtime a zip package was built for"
           kosli create flow "$KOSLI_FLOW" \
-            --description "Lambda package ${{ inputs.package_name }} from $SOURCE_REPOSITORY" \
+            --description "Lambda package ${PACKAGE_NAME} from $SOURCE_REPOSITORY" \
             --template-file "$RUNNER_TEMP/flow-template.yml"
           kosli begin trail "$KOSLI_TRAIL" --template-file "$RUNNER_TEMP/flow-template.yml"
 
@@ -519,7 +522,7 @@ jobs:
           jq -n --arg s3_key "$KEY" --arg fingerprint "$FINGERPRINT" --arg commit "$SOURCE_SHA" \
             '{s3_key: $s3_key, fingerprint: $fingerprint, commit: $commit}' > latest.json
           aws s3api put-object --bucket "$BUCKET" \
-            --key "${GITHUB_REPOSITORY#*/}/${{ inputs.package_name }}/latest.json" \
+            --key "${GITHUB_REPOSITORY#*/}/${PACKAGE_NAME}/latest.json" \
             --body latest.json --content-type application/json > /dev/null
 
       # evaluate-policy.yml refuses params for a control it is not asked to
