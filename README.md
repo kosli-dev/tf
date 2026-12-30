@@ -296,9 +296,10 @@ uvx --from checkov==3.4.3 checkov -d <directory of plan JSON files> \
 ```
 
 Do not set `baseline:` in `.checkov.yaml`. With a baseline loaded Checkov drops every passed check
-from its report, so the workflow scans twice, once without the baseline to count the checks that
-passed and once with it, and writes that count into the report. A `baseline:` entry in the config
-would apply to both scans and the report would read `passed: 0`. Each environment's scan therefore
+and every `#checkov:skip` comment-skipped check from its report, so the workflow scans twice, once
+without the baseline to count the passed and comment-skipped checks and once with it, and writes
+those counts back into the report. A `baseline:` entry in the config would apply to both scans and
+the report would read `passed: 0` and omit comment-skipped checks. Each environment's scan therefore
 takes about twice as long when a baseline is present.
 
 Checkov needs no secrets, so it still runs on Dependabot pull requests, where the Kosli steps are
