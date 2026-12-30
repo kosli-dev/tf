@@ -592,3 +592,132 @@ class TestTerraformVariables:
         assert result.returncode != 0
         assert "tf_vars line" in result.stdout
         assert written == b""
+
+
+class TestCheckovBaseline:
+    def _run_checkov_scan(self, tmp_path, *, baseline, unbaselined_json, baselined_json, cli_text):
+        work_dir = tmp_path / "work"
+        work_dir.mkdir()
+        if baseline:
+            (work_dir / ".checkov.baseline").write_text("{}\n")
+
+        fake_bin = tmp_path / "bin"
+        fake_bin.mkdir()
+        (fake_bin / "tf").write_text("#!/bin/sh\necho '{}'\n")
+        (fake_bin / "tf").chmod(0o755)
+
+        unbaselined_payload = tmp_path / "unbaselined.json"
+        unbaselined_payload.write_text(unbaselined_json)
+        baselined_payload = tmp_path / "baselined.json"
+        baselined_payload.write_text(baselined_json)
+        cli_payload = tmp_path / "cli.txt"
+        cli_payload.write_text(cli_text)
+
+        (fake_bin / "uvx").write_text(
+            "#!/usr/bin/env bash\n"
+            "set -e\n"
+            "out_dir=''\n"
+            "has_baseline=0\n"
+            "while [ $# -gt 0 ]; do\n"
+            "  case \"$1\" in\n"
+            "    --output-file-path) out_dir=\"$2\"; shift 2 ;;\n"
+            "    --baseline) has_baseline=1; shift 2 ;;\n"
+            "    *) shift ;;\n"
+            "  esac\n"
+            "done\n"
+            "mkdir -p \"$out_dir\"\n"
+            "if [ \"$has_baseline\" -eq 1 ]; then\n"
+            f"  cp {str(baselined_payload)!r} \"$out_dir/results_json.json\"\n"
+            f"  cp {str(cli_payload)!r} \"$out_dir/results_cli.txt\"\n"
+            "else\n"
+            f"  cp {str(unbaselined_payload)!r} \"$out_dir/results_json.json\"\n"
+            f"  cp {str(cli_payload)!r} \"$out_dir/results_cli.txt\"\n"
+            "fi\n"
+        )
+        (fake_bin / "uvx").chmod(0o755)
+
+        report_dir = tmp_path / "report_dir"
+        report_txt = tmp_path / "staging.checkov.txt"
+        report_json = tmp_path / "staging.checkov.json"
+        plan_json = tmp_path / "staging.plan.json"
+
+        env = {
+            "PATH": f"{fake_bin}:{os.environ['PATH']}",
+            "CHECKOV_VERSION": "3.4.3",
+            "environment": "staging",
+            "PLAN_JSON": str(plan_json),
+            "REPORT_DIR": str(report_dir),
+            "REPORT_TXT": str(report_txt),
+            "REPORT_JSON": str(report_json),
+        }
+        subprocess.run(
+            ["bash", "-e", "-c", _base_step("Checkov scan")["run"]],
+            cwd=work_dir,
+            env=env,
+            check=True,
+        )
+        return report_json.read_text(), report_txt.read_text()
+
+    def test_baseline_preserves_comment_skipped_checks(self, tmp_path):
+        import json
+
+        report_json, report_txt = self._run_checkov_scan(
+            tmp_path,
+            baseline=True,
+            unbaselined_json='{"summary": {"passed": 87, "failed": 14, "skipped": 12, "parsing_errors": 0}}\n',
+            baselined_json='{"summary": {"passed": 0, "failed": 0, "skipped": 14, "parsing_errors": 0}}\n',
+            cli_text="terraform_plan scan results:\n\nPassed checks: 0, Failed checks: 0, Skipped checks: 14\n",
+        )
+
+        summary = json.loads(report_json)["summary"]
+        assert summary["passed"] == 87
+        assert summary["skipped"] == 26
+        assert "Passed checks: 87, Failed checks: 0, Skipped checks: 26" in report_txt
+
+    def test_baseline_preserves_top_level_skipped_without_summary_key(self, tmp_path):
+        import json
+
+        report_json, report_txt = self._run_checkov_scan(
+            tmp_path,
+            baseline=True,
+            unbaselined_json='{"passed": 0, "failed": 0, "skipped": 2, "parsing_errors": 0}\n',
+            baselined_json='{"passed": 0, "failed": 0, "skipped": 1, "parsing_errors": 0}\n',
+            cli_text="Passed checks: 0, Failed checks: 0, Skipped checks: 1\n",
+        )
+
+        data = json.loads(report_json)
+        assert data["passed"] == 0
+        assert data["skipped"] == 3
+        assert "Passed checks: 0, Failed checks: 0, Skipped checks: 3" in report_txt
+
+    def test_baseline_with_zero_comment_skipped_keeps_baseline_count(self, tmp_path):
+        import json
+
+        report_json, report_txt = self._run_checkov_scan(
+            tmp_path,
+            baseline=True,
+            unbaselined_json='{"summary": {"passed": 87, "failed": 14, "skipped": 0, "parsing_errors": 0}}\n',
+            baselined_json='{"summary": {"passed": 0, "failed": 0, "skipped": 14, "parsing_errors": 0}}\n',
+            cli_text="Passed checks: 0, Failed checks: 0, Skipped checks: 14\n",
+        )
+
+        summary = json.loads(report_json)["summary"]
+        assert summary["passed"] == 87
+        assert summary["skipped"] == 14
+        assert "Passed checks: 87, Failed checks: 0, Skipped checks: 14" in report_txt
+
+    def test_without_baseline_leaves_skipped_untouched(self, tmp_path):
+        import json
+
+        report_json, report_txt = self._run_checkov_scan(
+            tmp_path,
+            baseline=False,
+            unbaselined_json='{"summary": {"passed": 87, "failed": 0, "skipped": 12, "parsing_errors": 0}}\n',
+            baselined_json="",
+            cli_text="Passed checks: 87, Failed checks: 0, Skipped checks: 12\n",
+        )
+
+        summary = json.loads(report_json)["summary"]
+        assert summary["passed"] == 87
+        assert summary["skipped"] == 12
+        assert "Passed checks: 87, Failed checks: 0, Skipped checks: 12" in report_txt

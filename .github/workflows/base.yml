@@ -351,24 +351,30 @@ jobs:
           if [ -f .checkov.baseline ]; then
             # A baseline turns the findings it lists into skipped checks, so
             # only new findings fail. With one loaded, Checkov also drops
-            # every passed check from the report, which would then read
-            # "passed: 0" and could not be told apart from a scan that
-            # skipped everything. So scan once without the baseline to count
-            # the checks that passed, once with it for the report, and put
-            # that count back into the report. The workflow passes
+            # every passed check and every #checkov:skip comment-skipped check
+            # from the report, so "passed" reads 0 and "skipped" counts only
+            # baselined findings. Scan once without the baseline to count the
+            # passed and comment-skipped checks, once with it for the report,
+            # and put those counts back into the report. The workflow passes
             # --baseline itself because a "baseline:" entry in .checkov.yaml
             # would apply to the first scan as well.
             checkov_scan --output json --output-file-path "$REPORT_DIR/unbaselined"
             passed=$(jq '(.summary // .) | .passed' "$REPORT_DIR/unbaselined/results_json.json")
+            comment_skipped=$(jq '(.summary // .) | .skipped' "$REPORT_DIR/unbaselined/results_json.json")
             checkov_scan \
               --baseline .checkov.baseline --output-baseline-as-skipped \
               --output cli --output json \
               --output-file-path "$REPORT_DIR"
-            jq --argjson passed "$passed" \
-              'if has("summary") then .summary.passed = $passed else .passed = $passed end' \
+            baseline_skipped=$(jq '(.summary // .) | .skipped' "$REPORT_DIR/results_json.json")
+            skipped=$((comment_skipped + baseline_skipped))
+            jq --argjson passed "$passed" --argjson skipped "$skipped" \
+              'if has("summary") then .summary.passed = $passed | .summary.skipped = $skipped else .passed = $passed | .skipped = $skipped end' \
               "$REPORT_DIR/results_json.json" > "$REPORT_DIR/results_json.patched"
             mv "$REPORT_DIR/results_json.patched" "$REPORT_DIR/results_json.json"
-            sed -i -E "s/^Passed checks: [0-9]+,/Passed checks: ${passed},/" "$REPORT_DIR/results_cli.txt"
+            sed -i -E \
+              -e "s/^Passed checks: [0-9]+,/Passed checks: ${passed},/" \
+              -e "s/^(Passed checks: [0-9]+, Failed checks: [0-9]+, Skipped checks: )[0-9]+/\1${skipped}/" \
+              "$REPORT_DIR/results_cli.txt"
           else
             checkov_scan --output cli --output json --output-file-path "$REPORT_DIR"
           fi
